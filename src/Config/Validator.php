@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhpMyAdmin\Config;
 
+use mysqli;
 use PhpMyAdmin\Config;
 use PhpMyAdmin\Core;
 use PhpMyAdmin\Sanitize;
@@ -15,8 +16,6 @@ use function array_map;
 use function array_merge;
 use function array_shift;
 use function count;
-use function error_clear_last;
-use function error_get_last;
 use function explode;
 use function filter_var;
 use function htmlspecialchars;
@@ -29,6 +28,8 @@ use function mysqli_connect;
 use function mysqli_report;
 use function preg_match;
 use function preg_replace;
+use function restore_error_handler;
+use function set_error_handler;
 use function sprintf;
 use function str_replace;
 use function str_starts_with;
@@ -236,25 +237,21 @@ class Validator
         $error = null;
         $host = Core::sanitizeMySQLHost($host);
 
-        error_clear_last();
-
         $socket = $socket === '' ? null : $socket;
         $port = $port === '' ? null : (int) $port;
 
         mysqli_report(MYSQLI_REPORT_OFF);
 
-        $conn = @mysqli_connect($host, $user, $pass, '', $port, $socket);
+        [$conn, $warning] = self::withWarning(
+            static fn (): mysqli|false => mysqli_connect($host, $user, $pass, '', $port, $socket),
+        );
         if (! $conn) {
             $error = __('Could not connect to the database server!');
+            if ($warning !== null) {
+                $error .= ' - ' . $warning;
+            }
         } else {
             mysqli_close($conn);
-        }
-
-        if ($error !== null) {
-            $lastError = error_get_last();
-            if ($lastError !== null) {
-                $error .= ' - ' . $lastError['message'];
-            }
         }
 
         return $error === null ? true : [$errorKey => $error];
@@ -397,22 +394,46 @@ class Validator
             return $result;
         }
 
-        error_clear_last();
-
-        $matches = [];
         // in libraries/ListDatabase.php _checkHideDatabase(),
         // a '/' is used as the delimiter for hide_db
-        @preg_match('/' . Util::requestString($values[$path]) . '/', '', $matches);
+        [, $warning] = self::withWarning(
+            static fn (): int|false => preg_match('/' . Util::requestString($values[$path]) . '/', ''),
+        );
 
-        $currentError = error_get_last();
-
-        if ($currentError !== null) {
-            $error = preg_replace('/^preg_match\(\): /', '', $currentError['message']);
-
-            return [$path => $error];
+        if ($warning !== null) {
+            return [$path => preg_replace('/^preg_match\(\): /', '', $warning)];
         }
 
         return $result;
+    }
+
+    /**
+     * Calls the function and returns its result with the message of the last warning it raised.
+     *
+     * The warning is caught by a handler of its own: error_get_last() cannot be used, as PHP does
+     * not record an error that a user error handler (ErrorHandler::handleError()) has handled.
+     *
+     * @param callable(): T $callback
+     *
+     * @return array{T, string|null}
+     *
+     * @template T
+     */
+    private static function withWarning(callable $callback): array
+    {
+        $warning = null;
+        set_error_handler(static function (int $errno, string $errstr) use (&$warning): bool {
+            $warning = $errstr;
+
+            return true;
+        });
+        try {
+            $result = $callback();
+        } finally {
+            restore_error_handler();
+        }
+
+        return [$result, $warning];
     }
 
     /**
